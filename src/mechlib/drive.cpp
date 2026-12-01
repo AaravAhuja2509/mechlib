@@ -7,28 +7,17 @@
 #include <cstring>
 #include <string>
 
+#include "odometry.hpp"
 #include "screen.hpp"
 
 namespace mechlib {
 
 namespace {
 
-const int LOOP_MS = 10;
-const double LOOP_DT = LOOP_MS / 1000.0;
-
-// When is a move done? Close enough AND nearly stopped, for SETTLE_MS in a row.
-const double DRIVE_SETTLE_INCHES = 0.5;
-const double DRIVE_SETTLE_SPEED = 2.0;   // inches per second
-const double TURN_SETTLE_DEGREES = 1.0;
-const double TURN_SETTLE_SPEED = 5.0;    // degrees per second
-const int SETTLE_MS = 100;
-// Friction can stop a robot just outside those limits. If it stays stopped
-// within twice the limit for STOPPED_MS, the move ends instead of waiting for
-// the timeout (MoveResult.finalError still shows how far off it was).
-const int STOPPED_MS = 250;
-
-// Max increase in drive voltage per loop, so the robot doesn't wheelie or slip.
-const double SLEW_MV = 600.0;
+const double GRAVITY = 386.09;  // inches per second per second
+// Rubber wheels on foam tiles grip at about the robot's weight. Using 80% of
+// that for speeding up and slowing down keeps the wheels from spinning.
+const double FORWARD_GRIP = 0.8;
 
 // The default gains were tuned in simulation for this reference robot:
 // 6 blue motors, 36:48 (450 RPM), 3.25" wheels, 11.5" track width.
@@ -43,30 +32,11 @@ const PIDGains REF_HEADING_GAINS = {150.0, 0.0, 8.0};
 const char* GAINS_FILE = "/usd/mechlib_gains.txt";
 const char* GAINS_HEADER = "mechlib-gains-v1";
 
-// Any angle -> the range -180 to 180, so turns always go the short way.
-double wrapAngle(double degrees) {
-  degrees = std::fmod(degrees + 180.0, 360.0);
-  if (degrees < 0) degrees += 360.0;
-  return degrees - 180.0;
-}
-
 // Scale the reference robot's gains to a robot that moves speedRatio times as
 // far per millivolt, so it reacts about the same way.
 PIDGains scaleGains(PIDGains ref, double speedRatio) {
   if (!(speedRatio > 0)) return ref;
   return {ref.kP / speedRatio, ref.kI / speedRatio, ref.kD / speedRatio};
-}
-
-// Average of the motors that are plugged in (unplugged motors read infinity).
-double averageFinite(const std::vector<double>& values, int& count) {
-  double total = 0.0;
-  for (double v : values) {
-    if (std::isfinite(v)) {
-      total += v;
-      count++;
-    }
-  }
-  return total;
 }
 
 }  // namespace
@@ -84,11 +54,25 @@ Drive::Drive(const DriveConfig& config)
   right_.set_encoder_units_all(pros::MotorEncoderUnits::degrees);
   left_.set_brake_mode_all(pros::MotorBrake::coast);
   right_.set_brake_mode_all(pros::MotorBrake::coast);
+  odom_ = std::make_unique<Odometry>(config_, left_, right_, imu_);
+
+  // The robot's physics, from the config.
+  double rpm = 600.0;
+  if (config_.cartridge == pros::MotorGearset::green) rpm = 200.0;
+  if (config_.cartridge == pros::MotorGearset::red) rpm = 100.0;
+  physics.topSpeed = rpm * config_.gear_ratio / 60.0 * M_PI * config_.wheel_diameter;
+  // Both sides at full speed in opposite directions.
+  physics.turnSpeed = config_.track_width > 0 ? 2.0 * physics.topSpeed / config_.track_width * 180.0 / M_PI : 0.0;
+  physics.maxAccel = FORWARD_GRIP * GRAVITY;
+  double grip = std::isfinite(config_.grip) ? std::clamp(config_.grip, 0.05, 1.5) : 0.4;
+  physics.sideAccel = grip * GRAVITY;
 
   driveGains = defaultDriveGains();
   turnGains = defaultTurnGains();
   headingGains = defaultHeadingGains();
 }
+
+Drive::~Drive() = default;
 
 void Drive::initialize() {
   startScreen();
@@ -97,7 +81,8 @@ void Drive::initialize() {
   imu_.reset(true);
   // reset() can return early if the IMU was already calibrating, so also wait here.
   for (int t = 0; imu_.is_calibrating() && t < 3000; t += 10) pros::delay(10);
-  resetHeading();
+  setPose(0, 0, 0);
+  odom_->start();  // start tracking now that the IMU is ready
 
   bool loaded = loadGains();
   if (!imuWorking()) {
@@ -108,14 +93,32 @@ void Drive::initialize() {
     pros::lcd::print(0, "mechlib ready (default gains)");
   }
 
-  // Live readout on the brain screen.
+  // Live readout on the brain screen: where the robot is, and what it's
+  // tracking with. A sensor that stops working shows up here.
   pros::Task screen([this] {
     while (true) {
-      pros::lcd::print(1, "Distance: %.1f in", getInches());
-      pros::lcd::print(2, "Rotation: %.1f deg", getRotation());
+      Pose p = getPose();
+      pros::lcd::print(1, "X %.1f  Y %.1f  Heading %.1f", p.x, p.y, p.heading);
+      // Without a working tracking wheel, distance comes from the motors.
+      const char* distance = "motors";
+      if (odom_->hasVertical()) distance = odom_->verticalOk() ? "wheel" : "WHEEL LOST";
+      const char* side = "";
+      if (odom_->hasHorizontal()) side = odom_->horizontalOk() ? " + side wheel" : " + SIDE WHEEL LOST";
+      pros::lcd::print(2, "%s + %s%s", odom_->imuOk() ? "IMU" : "IMU LOST", distance, side);
       pros::delay(50);
     }
   });
+}
+
+void Drive::startOdometry() {
+  if (odom_->started()) return;
+  // Moves need to know where the robot is. drive.initialize() normally
+  // starts this, after calibrating the IMU.
+  if (!warnedInit_) {
+    warnedInit_ = true;
+    pros::lcd::print(0, "mechlib: call drive.initialize() first!");
+  }
+  odom_->start();
 }
 
 // ----------------------------------------------------------------------------
@@ -145,159 +148,36 @@ void Drive::driverControl(pros::Controller& controller) {
 
   // Keep the target heading where the driver left it, so an autonomous move
   // started from driver control (for testing) holds the current heading.
-  double rotation = imu_.get_rotation();
-  if (std::isfinite(rotation)) targetHeading_ = rotation;
+  if (odom_->started()) targetHeading_ = odom_->heading();
 }
 
 // ----------------------------------------------------------------------------
-// Autonomous moves
+// Where the robot is
 // ----------------------------------------------------------------------------
 
-MoveResult Drive::move(double inches, int timeoutMs, int maxSpeed) {
-  MoveResult result;
-  useBrake(true);
-
-  double maxVoltage = std::clamp(maxSpeed, 1, 100) * 120.0;
-  // I needs to start working before P alone gets too weak to move the robot
-  // (about 1500 mV), so the zone grows if kP is small.
-  double integralZone = std::max(6.0, driveGains.kP > 0 ? 1500.0 / driveGains.kP : 6.0);
-  PID drivePid(driveGains, integralZone, 3000.0);
-  PID headingPid(headingGains, 5.0, 2000.0);
-
-  left_.tare_position_all();
-  right_.tare_position_all();
-  bool useImu = imuWorking();
-  double holdHeading = targetHeading_;
-  double direction = inches >= 0 ? 1.0 : -1.0;
-
-  double lastPosition = 0.0;
-  double lastOutput = 0.0;
-  int settledMs = 0;
-  int stoppedMs = 0;
-  int elapsed = 0;
-  result.timedOut = true;
-
-  for (; elapsed < timeoutMs; elapsed += LOOP_MS) {
-    double position = getInches();
-    double error = inches - position;
-    double speed = (position - lastPosition) / LOOP_DT;
-    lastPosition = position;
-    result.overshoot = std::max(result.overshoot, (position - inches) * direction);
-
-    // Drive PID: how hard to drive forward or back.
-    double output = std::clamp(drivePid.update(error, LOOP_DT), -maxVoltage, maxVoltage);
-    if (std::fabs(output) > std::fabs(lastOutput)) {  // slew: only limit speeding up
-      output = std::clamp(output, lastOutput - SLEW_MV, lastOutput + SLEW_MV);
-    }
-    lastOutput = output;
-
-    // Heading PID: steer back to the target heading.
-    // IMU rotation goes UP turning right, so a positive error means steer right.
-    double turn = 0.0;
-    double rotation = useImu ? imu_.get_rotation() : 0.0;
-    if (!std::isfinite(rotation)) useImu = false;  // IMU lost: finish on encoders only
-    if (useImu) {
-      double headingError = holdHeading - rotation;
-      result.headingDrift = std::max(result.headingDrift, std::fabs(headingError));
-      turn = headingPid.update(headingError, LOOP_DT);
-    }
-
-    setVoltage(output + turn, output - turn);
-
-    bool slow = std::fabs(speed) < DRIVE_SETTLE_SPEED;
-    settledMs = (slow && std::fabs(error) < DRIVE_SETTLE_INCHES) ? settledMs + LOOP_MS : 0;
-    stoppedMs = (slow && std::fabs(error) < 2 * DRIVE_SETTLE_INCHES) ? stoppedMs + LOOP_MS : 0;
-    if (settledMs >= SETTLE_MS || stoppedMs >= STOPPED_MS) {
-      result.timedOut = false;
-      break;
-    }
-    pros::delay(LOOP_MS);
-  }
-
-  stop();
-  result.timeMs = elapsed;
-  result.finalError = (inches - getInches()) * direction;
-  return result;
+void Drive::setPose(double x, double y, double heading) {
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(heading)) return;
+  odom_->setPose({x, y, heading});
+  targetHeading_ = heading;
 }
 
-MoveResult Drive::turn(double degrees, int timeoutMs, int maxSpeed) {
-  return turnToRotation(targetHeading_ + degrees, timeoutMs, maxSpeed);
-}
-
-MoveResult Drive::turnTo(double heading, int timeoutMs, int maxSpeed) {
-  return turnToRotation(targetHeading_ + wrapAngle(heading - targetHeading_), timeoutMs, maxSpeed);
-}
-
-MoveResult Drive::turnToRotation(double target, int timeoutMs, int maxSpeed) {
-  MoveResult result;
-  result.timedOut = true;
-  useBrake(true);
-
-  if (!imuWorking()) {
-    pros::lcd::print(0, "mechlib: IMU NOT WORKING, turn skipped");
-    return result;
-  }
-
-  double maxVoltage = std::clamp(maxSpeed, 1, 100) * 120.0;
-  // Same idea as in move(): I must kick in before P gets too weak to turn the robot.
-  double integralZone = std::max(20.0, turnGains.kP > 0 ? 2400.0 / turnGains.kP : 20.0);
-  PID turnPid(turnGains, integralZone, 3000.0);
-
-  double start = imu_.get_rotation();
-  double direction = target >= start ? 1.0 : -1.0;
-  double lastAngle = start;
-  int settledMs = 0;
-  int stoppedMs = 0;
-  int elapsed = 0;
-
-  for (; elapsed < timeoutMs; elapsed += LOOP_MS) {
-    double angle = imu_.get_rotation();
-    if (!std::isfinite(angle)) {  // IMU unplugged mid-turn: stop, don't spin
-      pros::lcd::print(0, "mechlib: IMU LOST, turn stopped");
-      break;
-    }
-    double error = target - angle;
-    double turnSpeed = (angle - lastAngle) / LOOP_DT;
-    lastAngle = angle;
-    result.overshoot = std::max(result.overshoot, (angle - target) * direction);
-
-    // Positive output = turn right: left side forward, right side back.
-    double output = std::clamp(turnPid.update(error, LOOP_DT), -maxVoltage, maxVoltage);
-    setVoltage(output, -output);
-
-    bool slow = std::fabs(turnSpeed) < TURN_SETTLE_SPEED;
-    settledMs = (slow && std::fabs(error) < TURN_SETTLE_DEGREES) ? settledMs + LOOP_MS : 0;
-    stoppedMs = (slow && std::fabs(error) < 2 * TURN_SETTLE_DEGREES) ? stoppedMs + LOOP_MS : 0;
-    if (settledMs >= SETTLE_MS || stoppedMs >= STOPPED_MS) {
-      result.timedOut = false;
-      break;
-    }
-    pros::delay(LOOP_MS);
-  }
-
-  stop();
-  targetHeading_ = target;
-  result.timeMs = elapsed;
-  double finalAngle = imu_.get_rotation();
-  if (std::isfinite(finalAngle)) result.finalError = (target - finalAngle) * direction;
-  return result;
+Pose Drive::getPose() {
+  Pose p = odom_->pose();
+  p.heading = std::fmod(odom_->heading(), 360.0);
+  if (p.heading < 0) p.heading += 360.0;
+  return p;
 }
 
 void Drive::resetHeading() {
-  imu_.tare_rotation();
-  targetHeading_ = 0.0;
+  Pose p = odom_->pose();
+  setPose(p.x, p.y, 0);
 }
 
 // ----------------------------------------------------------------------------
 // Default gains
 // ----------------------------------------------------------------------------
 
-double Drive::topSpeed() const {
-  double rpm = 600.0;
-  if (config_.cartridge == pros::MotorGearset::green) rpm = 200.0;
-  if (config_.cartridge == pros::MotorGearset::red) rpm = 100.0;
-  return rpm * config_.gear_ratio / 60.0 * M_PI * config_.wheel_diameter;
-}
+double Drive::topSpeed() const { return physics.topSpeed; }
 
 PIDGains Drive::defaultDriveGains() const {
   return scaleGains(REF_DRIVE_GAINS, topSpeed() / REF_WHEEL_SPEED);
@@ -312,10 +192,12 @@ PIDGains Drive::defaultHeadingGains() const {
   return scaleGains(REF_HEADING_GAINS, turnSpeed() / REF_TURN_SPEED);
 }
 
-double Drive::turnSpeed() const {
-  // Both sides at full speed in opposite directions.
-  if (!(config_.track_width > 0)) return 0.0;
-  return 2.0 * topSpeed() / config_.track_width * 180.0 / M_PI;
+double Drive::turnSpeed() const { return physics.turnSpeed; }
+
+// The voltage that drives the robot at this speed, if nothing slowed it down.
+double Drive::mvForSpeed(double inchesPerSecond) const {
+  if (!(physics.topSpeed > 0)) return 12000.0;
+  return inchesPerSecond / physics.topSpeed * 12000.0;
 }
 
 // ----------------------------------------------------------------------------
@@ -453,6 +335,15 @@ void Drive::checkSetup() {
   checkSide(config_.right_ports, false);
   stop();
 
+  // 3. Tracking wheels. Only once the motors and IMU are right, because this
+  // drives forward and back and turns on the spot.
+  bool hasWheel = config_.vertical_wheel.port != 0 || config_.horizontal_wheel.port != 0;
+  if (hasWheel && problems.empty() && reversed.empty()) {
+    pros::lcd::print(0, "Setup check: testing tracking wheels");
+    pros::delay(300);
+    checkTrackingWheels(problems);
+  }
+
   if (motorCount > 0 && static_cast<int>(reversed.size()) == motorCount) {
     // Every motor looks wrong. Every sign is wrong, the left and right lists are
     // swapped, or the IMU is upside down. Driving with the sticks tells them apart.
@@ -464,7 +355,7 @@ void Drive::checkSetup() {
     problems.insert(problems.end(), reversed.begin(), reversed.end());
   }
 
-  // 3. Report.
+  // 4. Report.
   if (problems.empty()) {
     pros::lcd::print(0, "Setup check: everything looks good!");
   } else {
@@ -477,21 +368,125 @@ void Drive::checkSetup() {
   }
 }
 
+// Step 3 of checkSetup(). Drive forward and back a little, then turn right
+// and back, and check that each tracking wheel rolled the way it should:
+//  - driving straight, the vertical wheel rolls as far as the drive wheels,
+//  - turning on the spot, a wheel rolls (its offset) x (the angle turned),
+//    because it sits that far from the turning center.
+void Drive::checkTrackingWheels(std::vector<std::string>& problems) {
+  const TrackingWheel* wheels[2] = {&config_.vertical_wheel, &config_.horizontal_wheel};
+  const char* names[2] = {"Vertical wheel", "Horizontal wheel"};
+  auto line = [](const char* format, auto... values) {
+    char text[64];
+    std::snprintf(text, sizeof(text), format, values...);
+    return std::string(text);
+  };
+
+  // How far a tracking wheel has rolled, in inches. NAN = no sensor.
+  auto wheelInches = [](const TrackingWheel& wheel) {
+    if (wheel.port == 0) return 0.0;
+    pros::Rotation sensor(static_cast<std::int8_t>(std::abs(wheel.port)));
+    std::int32_t raw = sensor.get_position();
+    if (raw == PROS_ERR) return static_cast<double>(NAN);
+    return (wheel.port < 0 ? -1.0 : 1.0) * raw * M_PI * wheel.diameter / 36000.0;
+  };
+  // How far the drive wheels have gone forward: the average of every motor.
+  auto driveInches = [&]() {
+    double total = 0.0;
+    int count = 0;
+    for (pros::MotorGroup* side : {&left_, &right_}) {
+      for (double degrees : side->get_position_all()) {
+        if (std::isfinite(degrees)) total += degrees, count++;
+      }
+    }
+    return count > 0 ? total / count * config_.gear_ratio * M_PI * config_.wheel_diameter / 360.0 : 0.0;
+  };
+  struct Reading {
+    double drive, wheel[2], radians;
+  };
+  auto read = [&]() {
+    return Reading{driveInches(), {wheelInches(*wheels[0]), wheelInches(*wheels[1])},
+                   imu_.get_rotation() * M_PI / 180.0};
+  };
+  // Run the sides at these voltages for a moment, then stop: how far did everything move?
+  auto movement = [&](int leftMv, int rightMv) {
+    Reading before = read();
+    left_.move_voltage(leftMv);
+    right_.move_voltage(rightMv);
+    pros::delay(350);
+    stop();
+    pros::delay(400);
+    Reading after = read();
+    return Reading{after.drive - before.drive,
+                   {after.wheel[0] - before.wheel[0], after.wheel[1] - before.wheel[1]},
+                   after.radians - before.radians};
+  };
+  Reading forward = movement(4000, 4000);
+  Reading back = movement(-4000, -4000);
+  Reading right = movement(4000, -4000);
+  Reading left = movement(-4000, 4000);
+  // Out and back added up, so the numbers are twice as big.
+  double straight = forward.drive - back.drive;          // inches, from the drive motors
+  double straightTurn = forward.radians - back.radians;  // should be about 0
+  double turned = right.radians - left.radians;          // radians, clockwise
+  double turnCenter = right.drive - left.drive;          // how far the center moved while turning (about 0)
+
+  for (int i = 0; i < 2; i++) {
+    const TrackingWheel& wheel = *wheels[i];
+    if (wheel.port == 0) continue;
+    if (!std::isfinite(forward.wheel[i] + back.wheel[i] + right.wheel[i] + left.wheel[i])) {
+      problems.push_back(line("%s: no sensor on port %d", names[i], std::abs(wheel.port)));
+      continue;
+    }
+    double rolled = forward.wheel[i] - back.wheel[i];
+    double spun = right.wheel[i] - left.wheel[i];
+    bool vertical = i == 0;
+    if (vertical) {
+      if (std::fabs(straight) < 2.0) continue;  // the robot hardly moved, so there's nothing to compare
+      // It rolls the way the robot drives, or its port sign is wrong.
+      if (rolled * straight < 0) {
+        problems.push_back(line("%s: change %d to %d", names[i], wheel.port, -wheel.port));
+        rolled = -rolled, spun = -spun;
+      }
+      // Turning on the spot, it rolls (center's travel) - offset x angle.
+      double offset = wheel.offset;
+      if (std::fabs(turned) > 0.3) {
+        offset = (turnCenter - spun) / turned;
+        if (std::fabs(offset - wheel.offset) > 0.75) {
+          problems.push_back(line("%s offset: %.1f, not %.1f", names[i], offset, wheel.offset));
+        }
+      }
+      // Driving straight, it rolls as far as the drive wheels went.
+      double ratio = std::fabs((rolled + offset * straightTurn) / straight);
+      if (std::fabs(ratio - 1.0) > 0.08 && ratio > 0) {
+        problems.push_back(line("%s size: %.2f, not %.2f", names[i], wheel.diameter / ratio, wheel.diameter));
+      }
+    } else {
+      // Turning on the spot, it rolls offset x angle (the robot doesn't slide sideways).
+      if (std::fabs(turned) < 0.3) continue;
+      double offset = spun / turned;
+      if (std::fabs(wheel.offset) >= 1.0 && offset * wheel.offset < 0 && std::fabs(offset + wheel.offset) < 0.75) {
+        // The right size but the wrong sign: the sensor reads backwards (or,
+        // if the wheel is really on the other side of the center, the offset
+        // has the wrong sign).
+        problems.push_back(line("%s: change %d to %d", names[i], wheel.port, -wheel.port));
+      } else if (std::fabs(offset - wheel.offset) > 0.75) {
+        problems.push_back(line("%s offset: %.1f, not %.1f", names[i], offset, wheel.offset));
+      }
+    }
+  }
+}
+
 // ----------------------------------------------------------------------------
 // Helpers
 // ----------------------------------------------------------------------------
 
 double Drive::getInches() {
-  int count = 0;
-  double total = averageFinite(left_.get_position_all(), count);
-  total += averageFinite(right_.get_position_all(), count);
-  if (count == 0) return 0.0;
-  double motorDegrees = total / count;
-  return motorDegrees / 360.0 * config_.gear_ratio * M_PI * config_.wheel_diameter;
+  return odom_->forwardTravel() - moveStartTravel_;
 }
 
 double Drive::getRotation() {
-  return imu_.get_rotation();
+  return odom_->started() ? odom_->heading() : imu_.get_rotation();
 }
 
 bool Drive::imuWorking() {
@@ -515,6 +510,13 @@ void Drive::stop() {
   right_.move_voltage(0);
   left_.brake();
   right_.brake();
+}
+
+// Let the robot roll on (a chained move hands over to the next one).
+void Drive::coast() {
+  useBrake(false);
+  left_.move_voltage(0);
+  right_.move_voltage(0);
 }
 
 void Drive::useBrake(bool brake) {
